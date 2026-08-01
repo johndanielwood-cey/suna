@@ -13,6 +13,23 @@ const DEFAULT_SOURCE_URL = 'https://models.dev/api.json';
 const DEFAULT_REFRESH_MS = 60 * 60 * 1_000;
 const DEFAULT_TIMEOUT_MS = 15_000;
 
+const CUSTOM_PROVIDERS: ModelsDevProvider[] = [
+  { id: 'cheaperinference', name: 'CheaperInference', env: ['CUSTOM_CHEAPERINFERENCE_API_KEY'], api: 'https://api.cheaperinference.com/v1', npm: '@ai-sdk/openai-compatible', models: {} },
+  { id: 'azure-foundry-sourcingtool', name: 'Azure Foundry - sourcingtool', env: ['CUSTOM_AZURE_FOUNDRY_API_KEY'], api: 'https://sourcingtool2-resource.services.ai.azure.com/api/projects/sourcingtool2/openai/v1', npm: '@ai-sdk/openai-compatible', models: {} },
+];
+const CUSTOM_MODEL_IDS: Record<string, string[]> = {
+  cheaperinference: ['claude-opus-5','claude-fable-5','claude-sonnet-5','claude-sonnet-4.6','claude-sonnet-4.5','claude-haiku-4.5','claude-opus-4.8','claude-opus-4.7','claude-opus-4.6','claude-opus-4.5','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna','gpt-5.5','gpt-5.4','gpt-5.4-mini','glm-5.2','glm-5.1','glm-5','glm-4.7','glm-4.6','glm-4.5','glm-4.5-air','gemini-3.1-pro-preview','gemini-3.1-pro','gemini-3.1-flash-lite','gemini-3-5-flash','gemini-3-flash-preview','gemini-2.5-flash','deepseek-v4-flash','deepseek-v4-pro','kimi-k3','minimax-m2.7','grok-4.5','aion-labs.aion-2-0'],
+  'azure-foundry-sourcingtool': ['DeepSeek-V3-0324','gpt-4.1','gpt-5.3-codex','gpt-5.4','gpt-5.4-2','gpt-5.6-luna','gpt-5.6-sol','gpt-5.6-terra','gpt-chat-latest','gpt-oss-120b','grok-4-1-fast-reasoning','grok-4-20-reasoning','Kimi-K2.6','mistral-ocr-4-0','model-router','model-router-2','text-embedding-3-large','text-embedding-3-small'],
+};
+
+def addCustomProviders(data: ModelsDevResponse) -> ModelsDevResponse:
+  out = dict(data)
+  for provider in CUSTOM_PROVIDERS:
+    models = {id: {'id': id, 'name': id, 'reasoning': bool(__import__('re').match(r'^(gpt-5|glm-5|deepseek|kimi|grok)', id)), 'tool_call': True, 'temperature': True, 'limit': {'context': 200000, 'output': 131072}} for id in CUSTOM_MODEL_IDS.get(provider['id'], [])}
+    out[provider['id']] = dict(provider, models=models)
+  return out
+
+
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 interface ModelsDevModel extends CatalogModel {
@@ -79,6 +96,7 @@ export interface RuntimeModelCatalogOptions {
 }
 
 function normalizeCatalog(data: ModelsDevResponse, sourceUrl: string, fetchedAt: string): Catalog {
+  data = addCustomProviders(data);
   const providers: Catalog['providers'] = [];
   let modelCount = 0;
 
