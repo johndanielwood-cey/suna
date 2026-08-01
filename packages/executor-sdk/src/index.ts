@@ -1,0 +1,209 @@
+export type ExecutorRisk = 'read' | 'write' | 'destructive' | string;
+
+export interface ExecutorAction {
+  path: string;
+  name: string;
+  description: string;
+  risk: ExecutorRisk;
+  inputSchema: unknown;
+}
+
+export interface ExecutorConnector {
+  slug: string;
+  name: string;
+  provider: string;
+  status: string;
+  actions: ExecutorAction[];
+}
+
+export interface ExecutorToolMatch {
+  tool: string;
+  connector: string;
+  action: string;
+  risk: ExecutorRisk;
+  description: string;
+  inputSchema: unknown;
+}
+
+export interface ExecutorCallResult<T = unknown> {
+  ok: boolean;
+  data?: T;
+  risk?: ExecutorRisk;
+  status?: string;
+  reason?: string;
+  /** For a `pending_approval` result: the execution awaiting a human decision.
+   *  Re-issue `call()` with this id to keep waiting (indefinite pause). */
+  execution_id?: string | null;
+  /** true = still unresolved after the server's hold; poll again to keep pausing. */
+  retryable?: boolean;
+}
+
+export interface ExecutorClientOptions {
+  apiUrl: string;
+  token: string;
+  /**
+   * Project to operate against. When set, calls hit the project-explicit gateway
+   * routes (`/executor/projects/:projectId/{catalog,call}`), which accept ANY
+   * valid principal — a logged-in user token OR an in-sandbox session token.
+   * This is what makes the Executor usable identically on a laptop and inside a
+   * sandbox. When omitted, falls back to the legacy flat routes
+   * (`/executor/{connectors,call}`), which derive the project from a scoped
+   * session token (back-compat for already-baked sandboxes).
+   */
+  projectId?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export class ExecutorError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+    public body: unknown,
+  ) {
+    super(message);
+    this.name = 'ExecutorError';
+  }
+}
+
+export class ExecutorClient {
+  private readonly apiUrl: string;
+  private readonly token: string;
+  private readonly projectId?: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+
+  constructor(opts: ExecutorClientOptions) {
+    if (!opts.apiUrl.trim()) throw new Error('apiUrl is required');
+    if (!opts.token.trim()) throw new Error('token is required');
+    this.apiUrl = normalizeApiUrl(opts.apiUrl);
+    this.token = opts.token;
+    this.projectId = opts.projectId?.trim() || undefined;
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.timeoutMs = opts.timeoutMs ?? 60_000;
+  }
+
+  /** Catalog endpoint — project-explicit when a projectId is set, else legacy flat. */
+  private catalogPath(): string {
+    return this.projectId
+      ? `/executor/projects/${encodeURIComponent(this.projectId)}/catalog`
+      : '/executor/connectors';
+  }
+
+  /** Call endpoint — project-explicit when a projectId is set, else legacy flat. */
+  private callPath(): string {
+    return this.projectId
+      ? `/executor/projects/${encodeURIComponent(this.projectId)}/call`
+      : '/executor/call';
+  }
+
+  async connectors(): Promise<ExecutorConnector[]> {
+    const body = await this.request<{ connectors?: ExecutorConnector[] } | null>(
+      this.catalogPath(),
+    );
+    return body?.connectors ?? [];
+  }
+
+  async tools(): Promise<ExecutorToolMatch[]> {
+    return flattenCatalog(await this.connectors());
+  }
+
+  async discover(query = '', opts: { limit?: number } = {}): Promise<ExecutorToolMatch[]> {
+    const q = query.toLowerCase();
+    const matches: ExecutorToolMatch[] = [];
+    for (const tool of await this.tools()) {
+      const haystack = `${tool.tool} ${tool.description}`.toLowerCase();
+      if (!q || haystack.includes(q)) {
+        matches.push(tool);
+      }
+    }
+    return matches.slice(0, opts.limit ?? 20);
+  }
+
+  async describe(tool: string): Promise<ExecutorToolMatch | null> {
+    return (await this.tools()).find((candidate) => candidate.tool === tool) ?? null;
+  }
+
+  async call<T = unknown>(
+    connector: string,
+    action: string,
+    args: Record<string, unknown> = {},
+    opts: { approvalExecutionId?: string | null } = {},
+  ): Promise<ExecutorCallResult<T>> {
+    return this.request<ExecutorCallResult<T>>(this.callPath(), {
+      method: 'POST',
+      body: {
+        connector,
+        action,
+        args,
+        // Present only on a poll-loop retry of a call awaiting approval.
+        ...(opts.approvalExecutionId ? { approval_execution_id: opts.approvalExecutionId } : {}),
+      },
+    });
+  }
+
+  async request<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    const res = await this.fetchImpl(buildUrl(this.apiUrl, path), {
+      method: init.method ?? 'GET',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.token}` },
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    const text = await res.text();
+    const body = parseBody(text);
+    if (!res.ok) {
+      const message =
+        body && typeof body === 'object'
+          ? String(
+              (body as { reason?: unknown; error?: unknown; message?: unknown }).reason ??
+                (body as { error?: unknown }).error ??
+                (body as { message?: unknown }).message ??
+                `HTTP ${res.status}`,
+            )
+          : `HTTP ${res.status}`;
+      throw new ExecutorError(message, res.status, body);
+    }
+    return body as T;
+  }
+}
+
+export function createExecutorClient(opts: ExecutorClientOptions): ExecutorClient {
+  return new ExecutorClient(opts);
+}
+
+function flattenCatalog(connectors: ExecutorConnector[]): ExecutorToolMatch[] {
+  const tools: ExecutorToolMatch[] = [];
+  for (const connector of connectors) {
+    for (const action of connector.actions) {
+      tools.push({
+        tool: `${connector.slug}.${action.path}`,
+        connector: connector.slug,
+        action: action.path,
+        risk: action.risk,
+        description: action.description || action.name,
+        inputSchema: action.inputSchema,
+      });
+    }
+  }
+  return tools;
+}
+
+function normalizeApiUrl(input: string): string {
+  let trimmed = input.trim();
+  while (trimmed.endsWith('/')) trimmed = trimmed.slice(0, -1);
+  return trimmed.endsWith('/v1') ? trimmed : `${trimmed}/v1`;
+}
+
+function buildUrl(apiUrl: string, path: string): string {
+  const suffix = path.startsWith('/v1/') ? path.slice(3) : path.startsWith('/') ? path : `/${path}`;
+  return `${apiUrl}${suffix}`;
+}
+
+function parseBody(text: string): unknown {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}

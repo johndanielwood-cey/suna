@@ -1,0 +1,632 @@
+// Project sessions — session CRUD, sharing, public shares, preview candidates.
+
+import { backendApi } from '../../http/api-client';
+import { markSessionFresh } from '../../http/fresh-sessions';
+import { type ConnectorSharing, unwrap } from './shared';
+
+// ---------------------------------------------------------------------------
+// Project sessions — one branch + sandbox per row. session_id == sandbox_id
+// == branch_name (same UUID), so "Open session" routes to
+// /instances/{session_id}/dashboard.
+// ---------------------------------------------------------------------------
+
+export type ProjectSessionStatus =
+  | 'queued'
+  | 'branching'
+  | 'provisioning'
+  | 'running'
+  | 'stopped'
+  | 'failed'
+  | 'completed';
+
+export interface ProjectSession {
+  session_id: string;
+  account_id: string;
+  project_id: string;
+  branch_name: string;
+  base_ref: string;
+  sandbox_provider: 'daytona' | 'platinum' | 'e2b' | null;
+  sandbox_id: string;
+  sandbox_url: string | null;
+  opencode_session_id: string | null;
+  /**
+   * Resolved display name: the user-set `custom_name` if present, otherwise the
+   * auto title mirrored from OpenCode server-side during project session reads.
+   */
+  name: string | null;
+  /**
+   * The user-set name override (metadata.custom_name). Authoritative — when
+   * present it always wins over the server-mirrored OpenCode title. null = no
+   * override (display falls back to the auto title / branch).
+   */
+  custom_name: string | null;
+  agent_name: string | null;
+  status: ProjectSessionStatus;
+  error: string | null;
+  metadata: Record<string, unknown>;
+  opencode_sessions: ProjectOpenCodeSession[];
+  // Ownership + org-visibility (Phase 2 session sharing).
+  created_by?: string | null;
+  owner_email?: string | null;
+  owner_name?: string | null;
+  owner_type?: 'user' | 'service_account' | 'unknown' | null;
+  visibility?: 'private' | 'project' | 'restricted';
+  /** How the session was started — a policy class derived from the caller's
+   *  token kind, not the surface. A backend (PAT/service-account) create is
+   *  'backend'; a human web session is 'user'. See Kortix-as-a-Backend. */
+  origin?: 'user' | 'trigger' | 'schedule' | 'backend' | 'system';
+  /** The per-session secrets allowlist that was applied (identifiers); null = none. */
+  secrets_allowlist?: string[] | null;
+  sharing?: ConnectorSharing | null;
+  is_owner?: boolean;
+  can_manage_sharing?: boolean;
+  /** Whether the current viewer may open/read this session. */
+  can_access?: boolean;
+  /** Exact lifecycle state of the backing runtime resource, when present. */
+  runtime_status?: 'provisioning' | 'active' | 'stopped' | 'error' | 'archived' | null;
+  /** Server-managed soft-deletion audit fields, present in project inventory mode. */
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type SessionRuntimeContextScalar = string | number | boolean | null;
+export type SessionRuntimeContext = Record<string, SessionRuntimeContextScalar>;
+export interface SessionConnectorBinding {
+  authorization_id: string;
+}
+export type SessionConnectorBindings = Record<string, SessionConnectorBinding>;
+export type SessionConnectorBindingInput =
+  | {
+      authorization_id: string;
+      /** @deprecated Use `authorization_id`. Equal dual IDs remain accepted. */
+      profile_id?: string;
+    }
+  | {
+      authorization_id?: never;
+      /** @deprecated Use `authorization_id`. */
+      profile_id: string;
+    };
+export type SessionConnectorBindingsInput = Record<string, SessionConnectorBindingInput>;
+
+/** Public body for POST /projects/:projectId/sessions. */
+export interface CreateProjectSessionInput {
+  base_ref?: string;
+  agent_name?: string;
+  /** Slug of the sandbox template to boot from. Defaults to "default". */
+  sandbox_slug?: string;
+  initial_prompt?: string;
+  opencode_model?: string;
+  name?: string;
+  /** Client-generated RFC 4122 v4 UUID for optimistic navigation. */
+  session_id?: string;
+  provider?: 'daytona' | 'platinum' | 'e2b';
+  branch_already_created?: boolean;
+  metadata?: Record<string, unknown>;
+  /** Persisted and injected as one non-secret KORTIX_SESSION_CONTEXT JSON envelope. */
+  runtime_context?: SessionRuntimeContext;
+  /** Logical connector alias -> active authorization available to the caller. */
+  connector_bindings?: SessionConnectorBindingsInput;
+  /**
+   * When `connector_bindings` is set, unbound aliases fail closed.
+   * `inherit_unbound: true` keeps strategy-based default resolution for them.
+   */
+  inherit_unbound?: boolean;
+  /**
+   * Connector profiles that must resolve a strategy-compatible authorization
+   * before provisioning. Missing authorizations return
+   * `CONNECTOR_AUTHORIZATION_REQUIRED`.
+   */
+  require_connectors?: string[];
+  /**
+   * Kortix-as-a-Backend (backend-origin callers only). Narrow which project
+   * secrets (by identifier) this session's sandbox receives, from the agent's
+   * default set down to this list. `[]` = inject zero project secrets. Pure
+   * narrowing — can't widen beyond the agent's grant. Non-backend caller → 403.
+   */
+  secrets?: string[];
+}
+
+export interface WarmProjectSessionWorkspaceRefresh {
+  status: 'skipped' | 'unchanged' | 'updated' | 'failed';
+  before_sha?: string | null;
+  after_sha?: string | null;
+  error?: string;
+}
+
+export interface WarmProjectSessionResult {
+  session: ProjectSession;
+  reused: boolean;
+  workspace_refresh: WarmProjectSessionWorkspaceRefresh;
+}
+
+export interface ClaimWarmProjectSessionInput {
+  session_id: string;
+  agent_name?: string;
+  sandbox_slug?: string;
+}
+
+export interface ProjectOpenCodeSession {
+  id: string;
+  title: string | null;
+  parent_id: string | null;
+  project_id: string | null;
+  created_at: number | null;
+  updated_at: number | null;
+  archived_at: number | null;
+}
+
+/** @param options.scope - `project` asks for the manager-only full inventory. */
+export async function listProjectSessions(
+  projectId: string,
+  options?: { scope?: 'visible' | 'project' },
+) {
+  const params = new URLSearchParams();
+  if (options?.scope && options.scope !== 'visible') params.set('scope', options.scope);
+  const query = params.size > 0 ? `?${params}` : '';
+  return unwrap(await backendApi.get<ProjectSession[]>(`/projects/${projectId}/sessions${query}`));
+}
+
+/**
+ * Set who can see/open a session (private | project | members). Owner or
+ * project manager only. Reuses the connector/secret sharing intent shape.
+ */
+export async function setProjectSessionSharing(
+  projectId: string,
+  sessionId: string,
+  intent: ConnectorSharing,
+) {
+  return unwrap(
+    await backendApi.put<ProjectSession>(
+      `/projects/${projectId}/sessions/${sessionId}/sharing`,
+      intent,
+    ),
+  );
+}
+
+export interface SessionPreviewCandidate {
+  id: string;
+  label: string;
+  port: number;
+  path: string;
+  status: 'online' | 'offline' | 'unknown';
+  source: string;
+}
+
+export interface SessionPublicShare {
+  share_id: string;
+  session_id: string;
+  project_id: string;
+  resource_type: 'preview' | 'file' | string;
+  label: string;
+  port: number | null;
+  path: string;
+  file_path: string | null;
+  mode: 'view' | 'interactive' | string;
+  allow_websocket: boolean;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
+  public_token?: string;
+  public_path?: string;
+  proxy_path?: string;
+}
+
+export interface CreateSessionPublicShareInput {
+  preview_id?: string;
+  preview?: {
+    label?: string;
+    url?: string;
+    port?: number;
+    path?: string;
+  };
+  file?: {
+    label?: string;
+    path: string;
+  };
+  mode?: 'view' | 'interactive';
+  label?: string;
+  expires_at?: string | null;
+}
+
+export async function getSessionPreviewCandidates(projectId: string, sessionId: string) {
+  return unwrap(
+    await backendApi.get<{ candidates: SessionPreviewCandidate[] }>(
+      `/projects/${projectId}/sessions/${sessionId}/previews`,
+    ),
+  );
+}
+
+export async function listSessionPublicShares(projectId: string, sessionId: string) {
+  return unwrap(
+    await backendApi.get<{ shares: SessionPublicShare[] }>(
+      `/projects/${projectId}/sessions/${sessionId}/public-shares`,
+      { showErrors: false },
+    ),
+  );
+}
+
+export async function createSessionPublicShare(
+  projectId: string,
+  sessionId: string,
+  input: CreateSessionPublicShareInput,
+) {
+  return unwrap(
+    await backendApi.post<{ share: SessionPublicShare }>(
+      `/projects/${projectId}/sessions/${sessionId}/public-shares`,
+      input,
+    ),
+  );
+}
+
+export async function revokeSessionPublicShare(
+  projectId: string,
+  sessionId: string,
+  shareId: string,
+) {
+  return unwrap(
+    await backendApi.delete<{ share: SessionPublicShare }>(
+      `/projects/${projectId}/sessions/${sessionId}/public-shares/${shareId}`,
+    ),
+  );
+}
+
+export async function createProjectSession(projectId: string, input?: CreateProjectSessionInput) {
+  const session = unwrap(
+    await backendApi.post<ProjectSession>(`/projects/${projectId}/sessions`, input ?? {}),
+  );
+  // Mark freshly-created EMPTY sessions so the session page shows the instant
+  // typeable shell instead of the resume loader. THE chokepoint for every empty
+  // project-session create path (sidebar button, ⌘T shortcut, command palette).
+  // `session_id` is exactly the route param those navigations land on.
+  // Skip when an initial_prompt is set: those sessions get a server-side reply,
+  // so they must mount the real chat to stream it (the shell would hold it back).
+  if (!input?.initial_prompt) {
+    markSessionFresh((session as ProjectSession | undefined)?.session_id);
+  }
+  return session;
+}
+
+export async function ensureWarmProjectSession(projectId: string) {
+  const result = unwrap(
+    await backendApi.post<WarmProjectSessionResult>(
+      `/projects/${projectId}/sessions/warm`,
+      {},
+    ),
+  );
+  markSessionFresh(result.session.session_id);
+  return result;
+}
+
+export async function claimWarmProjectSession(
+  projectId: string,
+  input: ClaimWarmProjectSessionInput,
+) {
+  const session = unwrap(
+    await backendApi.post<ProjectSession>(
+      `/projects/${projectId}/sessions/warm/claim`,
+      input,
+      { showErrors: false },
+    ),
+  );
+  markSessionFresh(session.session_id);
+  return session;
+}
+
+export async function getProjectSession(
+  projectId: string,
+  sessionId: string,
+  options?: { showErrors?: boolean },
+) {
+  return unwrap(
+    await backendApi.get<ProjectSession>(`/projects/${projectId}/sessions/${sessionId}`, {
+      showErrors: options?.showErrors,
+    }),
+  );
+}
+
+/** One governed action an agent took in a session (from the executor audit). */
+export interface SessionAuditAction {
+  execution_id: string;
+  action: string;
+  connector_id: string | null;
+  /** Connector slug — `${connector}.${action}` is the fully-qualified tool
+   *  path project policies match against. Null on very old rows whose
+   *  connector was deleted. */
+  connector?: string | null;
+  /** ok | error | denied | pending_approval */
+  status: string;
+  /** read | write | destructive | null */
+  risk: string | null;
+  acted_by: string | null;
+  acted_by_email: string | null;
+  /** Who resolved the gated action — set for both approve and deny; null while
+   *  still awaiting a decision. */
+  resolved_by: string | null;
+  resolved_by_email: string | null;
+  /**
+   * Redacted detail the gateway recorded. For a gated call this carries
+   * `args_preview` — the (secret-stripped) arguments the call would run with,
+   * which is what makes an approval decidable rather than a guess.
+   */
+  result_summary: Record<string, unknown> | null;
+  at: string;
+  resolved_at: string | null;
+  /**
+   * Standalone page for reviewing and deciding this call. Non-null only while
+   * the row is unresolved; a settled decision carries no live link.
+   */
+  approval_url?: string | null;
+}
+
+export interface SessionAudit {
+  session_id: string;
+  agent: string | null;
+  /** False when the account lacks the Enterprise `auditAccess` entitlement —
+   *  `actions` then contains only unresolved pending approvals, not the full
+   *  historical trail. Absent on older backends (treat as true). */
+  audit_access?: boolean;
+  count: number;
+  actions: SessionAuditAction[];
+}
+
+/** Per-session audit trail: every executor-gated action the agent took, with its
+ *  risk + allow/ask/block verdict + who resolved it. Visible to anyone who can
+ *  see the session (its launcher + project managers). */
+export async function getSessionAudit(
+  projectId: string,
+  sessionId: string,
+  limit?: number,
+  options?: { showErrors?: boolean },
+) {
+  const qs = limit ? `?limit=${limit}` : '';
+  return unwrap(
+    await backendApi.get<SessionAudit>(`/projects/${projectId}/sessions/${sessionId}/audit${qs}`, {
+      showErrors: options?.showErrors,
+    }),
+  );
+}
+
+export interface SessionTranscriptToolCall {
+  tool: string;
+  status: string | null;
+}
+
+export interface SessionTranscriptMessage {
+  role: string;
+  created: string | null;
+  completed: string | null;
+  text: string;
+  tools: SessionTranscriptToolCall[];
+  files: Array<{ filename: string | null; mime: string | null }>;
+  reasoning_omitted: boolean;
+  error: { name?: string; message?: string } | null;
+}
+
+/** Compact server-side transcript read — text + tool calls, stripped of tool
+ *  inputs/outputs, for project automation (callable with project-scoped
+ *  session tokens, unlike the raw sandbox proxy). */
+export interface SessionTranscript {
+  available: boolean;
+  reason: string | null;
+  opencode_session_id: string | null;
+  message_count: number;
+  messages: SessionTranscriptMessage[];
+}
+
+export async function getSessionTranscript(
+  projectId: string,
+  sessionId: string,
+  options?: { limit?: number; chars?: number },
+) {
+  const search = new URLSearchParams();
+  if (options?.limit != null) search.set('limit', String(options.limit));
+  if (options?.chars != null) search.set('chars', String(options.chars));
+  const qs = search.toString();
+  return unwrap(
+    await backendApi.get<SessionTranscript>(
+      `/projects/${projectId}/sessions/${sessionId}/transcript${qs ? `?${qs}` : ''}`,
+    ),
+  );
+}
+
+/** One line of a session's voice-call transcript (`kortix.voice_call_turns`).
+ *  'user'/'agent' are either side of the spoken conversation; 'tool' is a
+ *  record of an `ask_kortix`/`run_command` call the voice-agent worker made
+ *  through the voice MCP (see apps/api/src/channels/voice/mcp.ts) — not
+ *  spoken, but part of "what did the voice agent DO" during the call. */
+export interface VoiceTranscriptTurn {
+  cursor: number;
+  role: 'user' | 'agent' | 'tool' | (string & {});
+  speaker: string | null;
+  text: string;
+  at: string;
+}
+
+export interface VoiceTranscript {
+  session_id: string;
+  call_id: string;
+  /** Whether a voice-agent worker is in the call's LiveKit room right now. */
+  live: boolean;
+  /** Highest `cursor` returned — pass back as `cursor` to page for only what's new. */
+  cursor: number;
+  count: number;
+  turns: VoiceTranscriptTurn[];
+}
+
+/** A session's live voice-call transcript — every spoken turn plus every
+ *  ask_kortix/run_command the worker issued, in one monotonic feed (a call's
+ *  `callId` IS its `sessionId`, so there is nothing else to key this by).
+ *  Visible to anyone who can see the session (same gate as `/audit`,
+ *  `/transcript`). Returns `{ turns: [] }` for a session that never made a
+ *  voice call — not a 404, since "no call yet" is the common case. */
+export async function getVoiceTranscript(
+  projectId: string,
+  sessionId: string,
+  options?: { cursor?: number; limit?: number; showErrors?: boolean },
+) {
+  const search = new URLSearchParams();
+  if (options?.cursor != null) search.set('cursor', String(options.cursor));
+  if (options?.limit != null) search.set('limit', String(options.limit));
+  const qs = search.toString();
+  return unwrap(
+    await backendApi.get<VoiceTranscript>(
+      `/projects/${projectId}/sessions/${sessionId}/voice-transcript${qs ? `?${qs}` : ''}`,
+      { showErrors: options?.showErrors },
+    ),
+  );
+}
+
+export async function updateProjectSession(
+  projectId: string,
+  sessionId: string,
+  input: {
+    name?: string;
+    metadata?: Record<string, unknown>;
+  },
+) {
+  return unwrap(
+    await backendApi.patch<ProjectSession>(`/projects/${projectId}/sessions/${sessionId}`, input),
+  );
+}
+
+export async function deleteProjectSession(projectId: string, sessionId: string) {
+  return unwrap(
+    await backendApi.delete<{ ok: boolean }>(`/projects/${projectId}/sessions/${sessionId}`),
+  );
+}
+
+export async function restartProjectSession(projectId: string, sessionId: string) {
+  return unwrap(
+    await backendApi.post<{ ok: boolean; session_id: string; status: string }>(
+      `/projects/${projectId}/sessions/${sessionId}/restart`,
+      {},
+    ),
+  );
+}
+
+/** Manual pause: stops the running sandbox in place, resumable via start(). */
+export async function stopProjectSession(projectId: string, sessionId: string) {
+  return unwrap(
+    await backendApi.post<{ ok: boolean; session_id: string; status: string }>(
+      `/projects/${projectId}/sessions/${sessionId}/stop`,
+      {},
+    ),
+  );
+}
+
+/**
+ * Change the model a session uses, mid-flight.
+ *
+ * `opencode_model` is set at create; this re-points an existing session. When
+ * the sandbox is live the change takes effect immediately (opencode restarts to
+ * rebuild its config), which ends any in-flight turn. `applied_live: false`
+ * means it was stored and will apply when the sandbox next starts.
+ */
+/** What a re-scope may change, and what it reports back. */
+export interface SessionScopeInput {
+  /**
+   * FULL new allowlist — this REPLACES the previous one. `null` stops narrowing
+   * (fall back to the agent's own grant); `[]` means "no project secrets at
+   * all". Those two are opposite, so the field is optional: omit it to leave
+   * secrets untouched.
+   */
+  secrets?: string[] | null;
+  /** FULL new binding map — REPLACES the previous one. Omit to leave untouched. */
+  connector_bindings?: SessionConnectorBindingsInput;
+  /**
+   * FULL new list of connector aliases this session REQUIRES — REPLACES the
+   * previous one. Omit to leave untouched.
+   *
+   * Unlike `connector_bindings`, an alias here needs nothing connected to it:
+   * that is the point. A binding says "use THIS connection" and must carry an
+   * authorization id, so it cannot express "this session needs Gmail and has
+   * none". Naming an alias here makes the next turn stop with
+   * `CONNECTOR_AUTHORIZATION_REQUIRED` and a connect prompt instead of letting
+   * the agent discover the gap mid-answer.
+   */
+  require_connectors?: string[] | null;
+}
+
+export interface SessionScope {
+  secrets_allowlist: string[] | null;
+  /** Aliases this session requires, connected or not. See `require_connectors`. */
+  required_connectors: string[] | null;
+  connector_bindings: SessionConnectorBindings;
+  dropped_secrets: string[];
+  added_secrets: string[];
+  dropped_bindings: string[];
+  /**
+   * False when a secret was dropped. Connector bindings resolve server-side at
+   * call time so they take effect immediately, but a secret the agent has
+   * already read stays in its context and in shells it already started —
+   * dropping it stops future DELIVERY, it does not un-read the value. Surface
+   * this rather than reporting a plain success.
+   */
+  retroactive: boolean;
+  detail: string;
+}
+
+/** @deprecated Use `SessionScope`. */
+export type SessionScopeResult = SessionScope;
+
+export async function getProjectSessionScope(
+  projectId: string,
+  sessionId: string,
+): Promise<SessionScope> {
+  return unwrap(
+    await backendApi.get<SessionScope>(
+      `/projects/${projectId}/sessions/${encodeURIComponent(sessionId)}/scope`,
+    ),
+  );
+}
+
+/**
+ * Re-scope a RUNNING session. Set semantics: what you send replaces what was
+ * there, and takes effect from the next prompt.
+ */
+export async function setProjectSessionScope(
+  projectId: string,
+  sessionId: string,
+  scope: SessionScopeInput,
+): Promise<SessionScope> {
+  return unwrap(
+    await backendApi.put<SessionScope>(
+      `/projects/${projectId}/sessions/${encodeURIComponent(sessionId)}/scope`,
+      scope,
+    ),
+  );
+}
+
+export interface SessionModelChangeResult {
+  opencode_model: string;
+  /** True only when a LIVE sandbox took the new model. */
+  applied_live: boolean;
+  /**
+   * `true` when a live push was required and FAILED: the model is stored, but
+   * the running harness still answers from the OLD one.
+   *
+   * Check this, never `!applied_live`, before telling a user the change landed.
+   * `applied_live: false` is also the ordinary answer for a session with no live
+   * sandbox, where the stored value IS the mechanism and the next start reads
+   * it. Treating the two the same is how a `502` env-sync failure got reported
+   * as "saved — applies when this session next starts".
+   */
+  push_failed?: true;
+  detail?: string;
+}
+
+export async function setProjectSessionModel(
+  projectId: string,
+  sessionId: string,
+  opencodeModel: string,
+): Promise<SessionModelChangeResult> {
+  return unwrap(
+    await backendApi.put<SessionModelChangeResult>(
+      `/projects/${projectId}/sessions/${encodeURIComponent(sessionId)}/model`,
+      { opencode_model: opencodeModel },
+    ),
+  );
+}
