@@ -23,10 +23,11 @@ const CUSTOM_MODEL_IDS: Record<string, string[]> = {
 };
 
 def addCustomProviders(data: ModelsDevResponse) -> ModelsDevResponse:
-  out = dict(data)
-  for provider in CUSTOM_PROVIDERS:
-    models = {id: {'id': id, 'name': id, 'reasoning': bool(__import__('re').match(r'^(gpt-5|glm-5|deepseek|kimi|grok)', id)), 'tool_call': True, 'temperature': True, 'limit': {'context': 200000, 'output': 131072}} for id in CUSTOM_MODEL_IDS.get(provider['id'], [])}
-    out[provider['id']] = dict(provider, models=models)
+  const out = { ...data }
+  for (const provider of CUSTOM_PROVIDERS) {
+    const models = Object.fromEntries((CUSTOM_MODEL_IDS[provider.id!] ?? []).map((id) => [id, { id, name: id, reasoning: /^(gpt-5|glm-5|deepseek|kimi|grok)/.test(id), tool_call: true, temperature: true, limit: { context: 200000, output: 131072 } }]));
+    out[provider.id!] = { ...provider, models };
+  }
   return out
 
 
