@@ -542,6 +542,64 @@ export function resolveInstallationOwnerType(
  * it's testable without a Hono context/DB (see unit-github-app-pat.test.ts).
  * Mirrors the accessors' own resolution order: App-DB > App-env > PAT.
  */
+export interface ManagedGithubPatValidation {
+  login: string;
+  owner: string;
+  ownerType: 'User' | 'Organization';
+}
+
+/**
+ * Validate both PAT identity and access to the configured managed-git owner.
+ * `/user` alone only proves that the token is syntactically valid; it does not
+ * prove that an organization-scoped/fine-grained token can see the target
+ * owner. The second request catches SSO/OAuth restrictions and wrong resource
+ * ownership during setup, before the first project creation.
+ */
+export async function validateManagedGithubPat(
+  token: string,
+  owner: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ManagedGithubPatValidation> {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'kortix-api',
+  };
+  const request = async (url: string) =>
+    fetchImpl(url, { headers, signal: AbortSignal.timeout(10_000) });
+
+  const userRes = await request('https://api.github.com/user');
+  if (!userRes.ok) {
+    throw new Error(
+      userRes.status === 401
+        ? 'GitHub rejected that token — check it was copied correctly and has not expired'
+        : `GitHub rejected the token (${userRes.status})`,
+    );
+  }
+  const user = (await userRes.json()) as { login?: string };
+  if (!user.login) throw new Error('GitHub accepted the token but returned no account login');
+
+  const ownerRes = await request(`https://api.github.com/users/${encodeURIComponent(owner)}`);
+  if (!ownerRes.ok) {
+    const sso = ownerRes.headers.get('x-github-sso');
+    const suffix = sso ? ' Authorize the token for the organization SSO policy and retry.' : '';
+    throw new Error(
+      ownerRes.status === 403
+        ? `GitHub denied access to owner ${owner}.${suffix || ' Check organization OAuth/PAT restrictions.'}`
+        : `GitHub owner ${owner} is not accessible with this token (${ownerRes.status}).${suffix}`,
+    );
+  }
+  const ownerBody = (await ownerRes.json()) as { login?: string; type?: string };
+  if (!ownerBody.login) throw new Error(`GitHub returned no login for owner ${owner}`);
+
+  return {
+    login: user.login,
+    owner: ownerBody.login,
+    ownerType: ownerBody.type === 'User' ? 'User' : 'Organization',
+  };
+}
+
 export function resolveManagedGitSource(input: {
   dbAppConfigured: boolean;
   envAppConfigured: boolean;
@@ -813,7 +871,15 @@ githubAppSetupRouter.openapi(
       },
     },
     responses: {
-      200: json(z.object({ ok: z.literal(true) }), 'Token stored'),
+      200: json(
+        z.object({
+          ok: z.literal(true),
+          login: z.string(),
+          owner: z.string(),
+          owner_type: z.enum(['User', 'Organization']),
+        }),
+        'Token validated and stored',
+      ),
       ...errors(400, 401, 403, 500),
     },
   }),
@@ -825,28 +891,9 @@ githubAppSetupRouter.openapi(
       return c.json({ error: true, message: 'token and owner are required', status: 400 }, 400);
     }
 
+    let validation: ManagedGithubPatValidation;
     try {
-      const res = await fetch('https://api.github.com/user', {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          Authorization: `Bearer ${token}`,
-          'User-Agent': 'kortix-api',
-        },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) {
-        return c.json(
-          {
-            error: true,
-            message:
-              res.status === 401
-                ? 'GitHub rejected that token — check it was copied correctly and has not expired'
-                : `GitHub rejected the token (${res.status})`,
-            status: 400,
-          },
-          400,
-        );
-      }
+      validation = await validateManagedGithubPat(token, owner);
     } catch (err) {
       return c.json(
         {
@@ -860,7 +907,7 @@ githubAppSetupRouter.openapi(
 
     await updateManagedGithubAppConfig({
       pat: token,
-      patOwner: owner,
+      patOwner: validation.owner,
       // A PAT and a GitHub App are mutually exclusive managed-git methods —
       // clear the App half so isConfigured()/source resolution never has to
       // guess which one is "active" (see git-backends/github.ts).
@@ -875,7 +922,12 @@ githubAppSetupRouter.openapi(
       installationId: undefined,
     });
 
-    return c.json({ ok: true as const });
+    return c.json({
+      ok: true as const,
+      login: validation.login,
+      owner: validation.owner,
+      owner_type: validation.ownerType,
+    });
   },
 );
 
