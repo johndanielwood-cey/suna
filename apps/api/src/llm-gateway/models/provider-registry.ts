@@ -14,6 +14,8 @@ const BASE_URL_FALLBACKS: Record<string, string> = {
   v0: 'https://api.v0.dev/v1',
   deepinfra: 'https://api.deepinfra.com/v1/openai',
   togetherai: 'https://api.together.xyz/v1',
+  cheaperinference: 'https://api.cheaperinference.com/v1',
+  'azure-foundry-sourcingtool': 'https://sourcingtool2-resource.services.ai.azure.com/api/projects/sourcingtool2/openai/v1',
 };
 
 const ANTHROPIC_BASE_URL = 'https://api.anthropic.com/v1';
