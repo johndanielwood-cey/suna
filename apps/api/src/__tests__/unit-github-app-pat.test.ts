@@ -19,6 +19,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import {
   resolveInstallationOwnerType,
   resolveManagedGitSource,
+  validateManagedGithubPat,
   verifyPastedGithubAppInstallation,
 } from '../platform/routes/github-app';
 
@@ -161,5 +162,39 @@ describe('verifyPastedGithubAppInstallation', () => {
     await expect(verifyPastedGithubAppInstallation('12345', pem, '987', fetchImpl)).rejects.toThrow(
       /resolve the installation owner/,
     );
+  });
+});
+
+
+describe('validateManagedGithubPat', () => {
+  test('validates identity and target organization visibility', async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string | URL) => {
+      calls.push(String(url));
+      if (String(url).endsWith('/user')) {
+        return new Response(JSON.stringify({ login: 'kortix-bot' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ login: 'BanpuGit', type: 'Organization' }), { status: 200 });
+    }) as typeof fetch;
+    await expect(validateManagedGithubPat('token', 'BanpuGit', fetchImpl)).resolves.toEqual({
+      login: 'kortix-bot', owner: 'BanpuGit', ownerType: 'Organization',
+    });
+    expect(calls).toEqual(['https://api.github.com/user', 'https://api.github.com/users/BanpuGit']);
+  });
+
+  test('rejects an expired/revoked token clearly', async () => {
+    const fetchImpl = (async () => new Response('{}', { status: 401 })) as typeof fetch;
+    await expect(validateManagedGithubPat('bad', 'BanpuGit', fetchImpl)).rejects.toThrow(/expired/i);
+  });
+
+  test('reports organization restriction failures', async () => {
+    let n = 0;
+    const fetchImpl = (async () => {
+      n += 1;
+      return n === 1
+        ? new Response(JSON.stringify({ login: 'kortix-bot' }), { status: 200 })
+        : new Response('{}', { status: 403, headers: { 'x-github-sso': 'required' } });
+    }) as typeof fetch;
+    await expect(validateManagedGithubPat('token', 'BanpuGit', fetchImpl)).rejects.toThrow(/SSO policy/i);
   });
 });
