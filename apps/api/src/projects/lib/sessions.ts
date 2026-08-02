@@ -35,7 +35,7 @@ import { DEFAULT_SANDBOX_SLUG, resolveTemplate } from '../../snapshots/builder';
 import {
   grantFromLoadedAgents,
   loadProjectAgents,
-  personalConnectorsForAgent,
+  requiredConnectorsForAgent,
   projectRequiresDeclaredAgents,
   resolveGovernedAgentGrant,
   sandboxFromLoadedAgents,
@@ -870,21 +870,19 @@ export async function createProjectSession(input: {
     }
   }
 
-  // Agent-declared personal connectors (connectors_personal): a session with this
-  // agent auto-requires the launching user's OWN connection for each — but only
-  // for an interactive ('user') session. A backend/service-account session has no
-  // single current user and manages connectors explicitly via connector_bindings,
-  // so its agent's personal declaration is not enforced here. (`loadedAgents` is
-  // already resolved above — reuse it rather than re-reading the manifest.)
-  const agentPersonalConnectors =
-    origin === 'user' ? personalConnectorsForAgent(agentName, loadedAgents) : [];
+  // Agent-declared required connectors (`connectors_required`, with the legacy
+  // `connectors_personal` alias normalized during manifest parsing) are enforced
+  // only for interactive user sessions. Backend/service-account sessions manage
+  // connector ownership explicitly through connector_bindings.
+  const agentRequiredConnectors =
+    origin === 'user' ? requiredConnectorsForAgent(agentName, loadedAgents) : [];
   const effectiveRequireConnectors = Array.from(
-    new Set<string>([...requireConnectors, ...agentPersonalConnectors]),
+    new Set<string>([...requireConnectors, ...agentRequiredConnectors]),
   );
 
   // Every connector this session touches — whether the caller bound it explicitly
   // (connector_bindings) or it's required as the user's own (require_connectors or
-  // the agent's connectors_personal) — must be granted to the session's agent.
+  // the agent's connectors_required) — must be granted to the session's agent.
   const grantCheckAliases = new Set<string>([
     ...(parsedConnectorBindings.bindings ? Object.keys(parsedConnectorBindings.bindings) : []),
     ...effectiveRequireConnectors,
