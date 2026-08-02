@@ -19,10 +19,12 @@
  *      (`preview.ts`: a prompt's `agent` field is forwarded untouched), so a
  *      session born under a broad agent could run a narrow one and still be
  *      handed the broad agent's full env. The grant is now resolved from the
- *      agent the prompt actually RUNS (`effectiveRunningAgent`). The default
- *      path replaces future secret delivery with that agent's grant. Operators
- *      can enable the strict grant lock to refuse a boundary switch because a
- *      later narrowing cannot un-read what the previous agent already read.
+ *      agent the prompt actually RUNS (`effectiveRunningAgent`), and a switch
+ *      that would cross a secret boundary is refused outright
+ *      (`AgentSecretGrantMismatchError` → 409) because narrowing the env on a
+ *      later turn cannot un-read what the previous agent already read: the
+ *      secrets are in the box's tmpfs env file, in every shell it spawned, and
+ *      in its own context.
  *
  * The pure helpers below carry the policy; `resolveSessionSecretGrant` is the
  * single I/O entry point both call sites use.
@@ -203,6 +205,10 @@ export function secretGrantEnvForRunningAgent(
 export interface SessionSecretGrantInput {
   projectId: string;
   repoUrl: string;
+  /** Authenticated upstream credential for server-side manifest reads. */
+  gitAuthToken?: string | null;
+  /** Authenticated upstream headers for server-side manifest reads. */
+  gitAuthHeaders?: Record<string, string>;
   /** Git context. Absent (a project with no default branch) means the manifest
    *  cannot be read at all, so there is no `agents:` map to narrow by and the
    *  grant is unrestricted — the documented back-compat path, NOT a failure. */
@@ -267,9 +273,10 @@ async function loadGrantForRunningAgent(
       {
         projectId: input.projectId,
         repoUrl: input.repoUrl,
+        gitAuthToken: input.gitAuthToken ?? null,
+        gitAuthHeaders: input.gitAuthHeaders,
         defaultBranch: input.defaultBranch,
         manifestPath: input.manifestPath ?? 'kortix.yaml',
-        gitAuthToken: null,
       },
       { rethrowReadErrors: true },
     );

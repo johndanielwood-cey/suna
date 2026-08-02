@@ -26,6 +26,7 @@ import {
   FormMessage,
 } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import {
   Item,
   ItemActions,
@@ -34,7 +35,6 @@ import {
   ItemMedia,
   ItemTitle,
 } from '@/components/ui/item';
-import { Label } from '@/components/ui/label';
 import Loading from '@/components/ui/loading';
 import {
   Modal,
@@ -68,24 +68,22 @@ import {
   type KortixAccount,
   type KortixProject,
 } from '@kortix/sdk';
-import { useDebounce } from '@/hooks/use-debounce';
 import { cn } from '@/lib/utils';
+import { useDebounce } from '@/hooks/use-debounce';
 import { useCurrentAccountStore } from '@/stores/current-account-store';
-import {
-  CubeIcon as Boxes,
-  CheckCircleIcon as CheckCircleSolid,
-  CaretUpDownIcon as ChevronsUpDown,
-  ArrowSquareOutIcon as ExternalLink,
-  GithubLogoIcon as Github,
-} from '@phosphor-icons/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { CheckCircleSolid } from '@mynaui/icons-react';
+import { Boxes, ChevronsUpDown, ExternalLink, Github } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { useEffect, useMemo, useState } from 'react';
 
 import { resolveCreateAccountSelection } from './create-account-selection';
 import { RepositoryPicker } from './github-import-pickers';
 import { GitHubSetupRequiredPanel, isAccountGitAdmin } from './github-setup-required-panel';
-import { startProjectOnboardingSession, startTemplateSetupSession } from './template-setup-session';
+import {
+  startProjectOnboardingSession,
+  startTemplateSetupSession,
+} from './template-setup-session';
 
 const sanitizeProjectName = (value: string) => value.replace(/[^a-zA-Z0-9._ -]+/g, '').trim();
 
@@ -101,10 +99,7 @@ const managedProjectSchema = z.object({
       z
         .string()
         .min(1, 'Project name is required')
-        .max(
-          PROJECT_NAME_MAX_LENGTH,
-          `Project name must be ${PROJECT_NAME_MAX_LENGTH} characters or fewer`,
-        ),
+        .max(PROJECT_NAME_MAX_LENGTH, `Project name must be ${PROJECT_NAME_MAX_LENGTH} characters or fewer`),
     ),
 });
 
@@ -119,7 +114,7 @@ type GitHubLinkFormValues = z.infer<typeof githubLinkSchema>;
 type RepositoryMode = 'github-create' | 'github-import' | 'managed';
 
 const REPOSITORY_MODE_DESCRIPTIONS: Record<RepositoryMode, string> = {
-  managed: 'Kortix creates and manages a private repository for this project.',
+  managed: 'Creates a private repository on this Kortix server (local Forgejo).',
   'github-create': 'Kortix creates a private repository in your GitHub account.',
   'github-import': 'Select an existing repository from your GitHub account.',
 };
@@ -339,8 +334,7 @@ export const ProjectCreateModal = ({
         const gitSettingsAccountId =
           effectiveAccountId ?? useCurrentAccountStore.getState().selectedAccountId;
         errorToast("Managed git isn't set up on this server", {
-          description:
-            'An admin needs to connect GitHub in Git settings before projects can be created.',
+          description: 'An admin needs to connect GitHub in Git settings before projects can be created.',
           ...(gitSettingsAccountId
             ? {
                 button: (
@@ -498,6 +492,7 @@ export const ProjectCreateModal = ({
       createMutation.mutate({
         account_id: effectiveAccountId,
         name: values.name,
+        provider: 'forgejo',
         source_item_id: effectiveSourceItemId,
       });
       return;
@@ -505,6 +500,9 @@ export const ProjectCreateModal = ({
     createMutation.mutate({
       account_id: effectiveAccountId,
       name: values.name,
+      provider: 'forgejo',
+      // One starter kit: every new project ships the full Kortix skill kit (the
+      // general-knowledge-worker template seeds every skill).
       starter_template: 'general-knowledge-worker',
       marketplace_items: [],
     });
@@ -1175,7 +1173,7 @@ function RepositoryOptions({
               size="sm"
               className="text-muted-foreground h-8 px-2 text-xs"
             >
-              {repositoryOptionsOpen ? 'Hide repository options' : 'Use my own GitHub'}
+              {repositoryOptionsOpen ? 'Hide repository options' : 'Choose local or GitHub storage'}
             </Button>
           </DisclosureTrigger>
           {onCloneTemplate ? (
@@ -1198,9 +1196,9 @@ function RepositoryOptions({
         <div className="space-y-1.5 pb-0.5">
           {collapsible ? <Label>Repository source</Label> : null}
           <Tabs value={repositoryMode} onValueChange={onModeChange}>
-            <TabsList className="w-full" aria-label="Repository source">
+            <TabsList type="secondary" className="w-full" aria-label="Repository source">
               <TabsTrigger value="managed" size="sm">
-                Kortix managed
+                Local Forgejo
               </TabsTrigger>
               <TabsTrigger value="github-create" size="sm">
                 Create in GitHub
@@ -1275,12 +1273,7 @@ function TemplatePicker({
         </div>
       </ModalBody>
       <ModalFooter>
-        <Button
-          type="button"
-          variant="outline-ghost"
-          className="w-full sm:w-auto"
-          onClick={onCancel}
-        >
+        <Button type="button" variant="outline-ghost" className="w-full sm:w-auto" onClick={onCancel}>
           Back
         </Button>
       </ModalFooter>

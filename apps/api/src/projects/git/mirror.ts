@@ -16,7 +16,7 @@ import type { GitBackedProject } from './types';
 
 export const execFileAsync = promisify(execFile);
 
-const refreshLocks = new Map<string, { promise: Promise<string>; forced: boolean }>();
+const refreshLocks = new Map<string, Promise<string>>();
 const lastRefreshAt = new Map<string, number>();
 
 /**
@@ -94,7 +94,9 @@ export async function makeSessionBranchRepo(projectId: string) {
 export function hostFromRepoUrl(repoUrl?: string | null): string {
   if (!repoUrl) return 'github.com';
   try {
-    return new URL(repoUrl).host;
+    // Preserve scheme and port so Git's URL-scoped extraheader matches private
+    // HTTP Forgejo origins as well as public HTTPS hosts.
+    return new URL(repoUrl).origin;
   } catch {
     return 'github.com';
   }
@@ -112,9 +114,16 @@ function gitAuthEnv(
       : {};
   const entries = Object.entries(resolvedHeaders);
   if (entries.length === 0) return {};
+  const authOrigin = /^https?:\/\//i.test(authHost)
+    ? authHost.replace(/\/+$/, '')
+    : `https://${authHost}`;
   const env: Record<string, string> = { GIT_CONFIG_COUNT: String(entries.length) };
   entries.forEach(([name, value], index) => {
-    env[`GIT_CONFIG_KEY_${index}`] = `http.https://${authHost}/.extraheader`;
+    // Scope credentials to the actual transport origin. Forgejo is served over
+    // HTTP on the private network; hard-coding https here silently omitted the
+    // Authorization header and caused non-interactive sessions to fail with
+    // `could not read Username`.
+    env[`GIT_CONFIG_KEY_${index}`] = `http.${authOrigin}/.extraheader`;
     env[`GIT_CONFIG_VALUE_${index}`] = `${name}: ${value}`;
   });
   return env;
@@ -428,11 +437,7 @@ async function doRefreshMirror(project: GitBackedProject, force = false) {
 
 export async function refreshMirror(project: GitBackedProject, force = false) {
   const current = refreshLocks.get(project.projectId);
-  if (current) {
-    if (!force || current.forced) return current.promise;
-    await current.promise;
-    return refreshMirror(project, true);
-  }
+  if (current) return current;
   const next = doRefreshMirror(project, force)
     .then(async (repoPath) => {
       // Bump the mirror dir's mtime on EVERY access (warm hits included) — the
@@ -442,12 +447,8 @@ export async function refreshMirror(project: GitBackedProject, force = false) {
       await utimes(repoPath, now, now).catch(() => {});
       return repoPath;
     })
-    .finally(() => {
-      if (refreshLocks.get(project.projectId)?.promise === next) {
-        refreshLocks.delete(project.projectId);
-      }
-    });
-  refreshLocks.set(project.projectId, { promise: next, forced: force });
+    .finally(() => refreshLocks.delete(project.projectId));
+  refreshLocks.set(project.projectId, next);
   return next;
 }
 
