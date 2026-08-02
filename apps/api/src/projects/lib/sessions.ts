@@ -68,7 +68,7 @@ import {
 import {
   canonicalConnectorAlias,
   parseSessionConnectorBindings,
-  resolveRequiredMemberConnectorProfiles,
+  resolveRequiredConnectorProfiles,
   sessionConnectorBindingsRequirePrivateVisibility,
   validateSessionConnectorBindings,
 } from './session-connector-bindings';
@@ -929,7 +929,7 @@ export async function createProjectSession(input: {
   // them into the binding set. A missing/revoked one fails create with a
   // structured CONNECTOR_CONNECTION_REQUIRED so the UI can prompt a connect.
   if (effectiveRequireConnectors.length > 0) {
-    const required = await resolveRequiredMemberConnectorProfiles({
+    const required = await resolveRequiredConnectorProfiles({
       accountId,
       projectId,
       actingUserId: userId,
