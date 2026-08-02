@@ -28,8 +28,8 @@ function addCustomProviders(data: ModelsDevResponse): ModelsDevResponse {
     const models = Object.fromEntries((CUSTOM_MODEL_IDS[provider.id!] ?? []).map((id) => [id, { id, name: id, reasoning: /^(gpt-5|glm-5|deepseek|kimi|grok)/.test(id), tool_call: true, temperature: true, limit: { context: 200000, output: 131072 } }]));
     out[provider.id!] = { ...provider, models };
   }
-  return out
-
+  return out;
+}
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
