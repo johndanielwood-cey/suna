@@ -14,12 +14,13 @@
  */
 import { codeStorageBackend } from './code-storage';
 import { githubBackend } from './github';
+import { forgejoBackend } from './forgejo';
 import type { GitHostBackend } from './types';
 
 const backends = new Map<string, GitHostBackend>([
   [githubBackend.id, githubBackend],
   [codeStorageBackend.id, codeStorageBackend],
-  // ['forgejo', forgejoBackend],
+  [forgejoBackend.id, forgejoBackend],
   // ['artifacts', artifactsBackend],
 ]);
 
