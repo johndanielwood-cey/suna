@@ -22,14 +22,14 @@ const CUSTOM_MODEL_IDS: Record<string, string[]> = {
   'azure-foundry-sourcingtool': ['DeepSeek-V3-0324','gpt-4.1','gpt-5.3-codex','gpt-5.4','gpt-5.4-2','gpt-5.6-luna','gpt-5.6-sol','gpt-5.6-terra','gpt-chat-latest','gpt-oss-120b','grok-4-1-fast-reasoning','grok-4-20-reasoning','Kimi-K2.6','mistral-ocr-4-0','model-router','model-router-2','text-embedding-3-large','text-embedding-3-small'],
 };
 
-def addCustomProviders(data: ModelsDevResponse) -> ModelsDevResponse:
+function addCustomProviders(data: ModelsDevResponse): ModelsDevResponse {
   const out = { ...data }
   for (const provider of CUSTOM_PROVIDERS) {
     const models = Object.fromEntries((CUSTOM_MODEL_IDS[provider.id!] ?? []).map((id) => [id, { id, name: id, reasoning: /^(gpt-5|glm-5|deepseek|kimi|grok)/.test(id), tool_call: true, temperature: true, limit: { context: 200000, output: 131072 } }]));
     out[provider.id!] = { ...provider, models };
   }
-  return out
-
+  return out;
+}
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
